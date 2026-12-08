@@ -17,10 +17,13 @@ import okhttp3.Request
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.GET
+import retrofit2.http.Path
 import retrofit2.http.Query
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
 data class FetchedTrackMetadata(
     val albumArtUriString: String?,
@@ -28,267 +31,336 @@ data class FetchedTrackMetadata(
     val albumTitle: String?
 )
 
-/**
- * Cliente mejorado de MusicBrainz + Cover Art Archive.
- * - Limpia sufijos como " - Topic" o "VEVO" para mejorar la búsqueda.
- * - Realiza un segundo intento con consulta simplificada si no hay resultados.
- * - Verifica la existencia real de la portada antes de devolver la URL.
- * - Implementa caché en memoria y caché de archivos de portada.
- */
 class MetadataFetcher private constructor(private val appContext: Context) {
-
-    private val userAgent: String
-        get() = appContext.getString(R.string.musicbrainz_user_agent)
-
+    private val userAgent get() = appContext.getString(R.string.musicbrainz_user_agent)
     private val mbMutex = Mutex()
-    @Volatile
-    private var lastMusicBrainzRequestAt = 0L
-
-    private val okHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+    @Volatile private var lastMusicBrainzRequestAt = 0L
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
-            val req = chain.request().newBuilder()
-                .header("User-Agent", userAgent)
-                .build()
-            chain.proceed(req)
-        }
-        .build()
-
-    private val retrofit: Retrofit = Retrofit.Builder()
+            chain.proceed(chain.request().newBuilder().header("User-Agent", userAgent).build())
+        }.build()
+    private val api = Retrofit.Builder()
         .baseUrl("https://musicbrainz.org/ws/2/")
-        .client(okHttp)
+        .client(http)
         .addConverterFactory(GsonConverterFactory.create())
         .build()
+        .create(MusicBrainzApi::class.java)
+    private val metadataCache = LruCache<String, CachedMeta>(300)
+    private val missingCoverIds = ConcurrentHashMap.newKeySet<String>()
+    private val coverArtDir by lazy { File(appContext.filesDir, "covers").apply { mkdirs() } }
 
-    private val musicBrainzApi: MusicBrainzApi = retrofit.create(MusicBrainzApi::class.java)
-
-    // Caché en memoria (resultado de la búsqueda)
-    private val metadataCache = LruCache<String, CachedMeta>(200)
-
-    // Directorio para guardar portadas descargadas (persistente)
-    private val coverArtDir: File by lazy {
-        File(appContext.filesDir, "covers").apply { mkdirs() }
-    }
-
-    private data class CachedMeta(
-        val albumArtUriString: String?,
-        val artistDisplayName: String?,
-        val albumTitle: String?
+    private data class CachedMeta(val metadata: FetchedTrackMetadata?, val expiresAt: Long)
+    private data class RankedRecording(
+        val recording: MbRecordingJson,
+        val artistName: String?,
+        val confidence: Double
     )
 
-    /**
-     * Obtiene metadatos y portada para una canción.
-     * @param title  Título de la canción
-     * @param artist Nombre del artista (puede venir de yt-dlp o de tags)
-     * @param albumHint Nombre de álbum conocido (opcional)
-     */
-    suspend fun fetchTrackMetadata(
-        title: String,
-        artist: String,
-        albumHint: String? = null
-    ): FetchedTrackMetadata? {
-        val t = cleanTitle(title)
-        val a = cleanArtist(artist)
-        if (t.isBlank() || a.isBlank()) return null
-        if (!isNetworkAvailable()) return null
+    suspend fun fetchTrackMetadata(title: String, artist: String, albumHint: String? = null): FetchedTrackMetadata? {
+        val cleanTitle = MetadataCleaner.cleanTrackTitle(title)
+        val cleanArtist = MetadataCleaner.cleanArtistName(artist)
+        val cleanAlbum = albumHint?.let(MetadataCleaner::cleanAlbumName)?.takeIf(String::isNotBlank)
+        if (cleanTitle.isBlank() || isUnknown(cleanTitle) || !isNetworkAvailable()) return null
 
-        val albumNorm = albumHint?.trim()?.takeIf { it.isNotBlank() }
-        val cacheKey = cacheKey(t, a, albumNorm)
-        metadataCache.get(cacheKey)?.let { c ->
-            return FetchedTrackMetadata(
-                albumArtUriString = c.albumArtUriString,
-                artistDisplayName = c.artistDisplayName,
-                albumTitle = c.albumTitle
+        val key = listOf(cleanTitle, cleanArtist, cleanAlbum.orEmpty())
+            .joinToString("|") { MetadataCleaner.normalizedForMatch(it) }
+        metadataCache.get(key)?.let { cached ->
+            if (cached.expiresAt > System.currentTimeMillis()) return cached.metadata
+            metadataCache.remove(key)
+        }
+
+        val queries = buildList {
+            add(recordingQuery(cleanTitle, cleanArtist, cleanAlbum, quoted = true))
+            add(recordingQuery(cleanTitle, cleanArtist, cleanAlbum, quoted = false))
+            if (cleanAlbum != null) add("recording:\"${escapeLucene(cleanTitle)}\" AND release:\"${escapeLucene(cleanAlbum)}\"")
+        }.distinct()
+
+        var ranked: List<RankedRecording> = emptyList()
+        var receivedSuccessfulResponse = false
+        for (query in queries) {
+            val response = search(query) ?: continue
+            receivedSuccessfulResponse = true
+            ranked = response.recordings.orEmpty()
+                .mapNotNull { rank(it, cleanTitle, cleanArtist, cleanAlbum) }
+                .sortedByDescending { it.confidence }
+            if (ranked.isNotEmpty()) break
+        }
+        val best = ranked.firstOrNull() ?: run {
+            if (receivedSuccessfulResponse) {
+                metadataCache.put(key, CachedMeta(null, System.currentTimeMillis() + NO_MATCH_TTL_MS))
+            }
+            return null
+        }
+
+        var selected = best
+        var selectedRelease: MbReleaseJson? = null
+        var cover: File? = null
+        for (candidate in ranked.take(MAX_RECORDING_CANDIDATES)) {
+            // Search responses usually omit releases; load them from the recording lookup
+            // before trying CAA so artwork retrieval works for ordinary search results too.
+            val recordingWithReleases = if (candidate.recording.releases.isNullOrEmpty()) {
+                lookupRecording(candidate.recording.id.orEmpty()) ?: candidate.recording
+            } else {
+                candidate.recording
+            }
+            val hydratedCandidate = candidate.copy(
+                recording = recordingWithReleases,
+                artistName = recordingWithReleases.artistCredit
+                    ?.joinToString("") { (it.name ?: it.artist?.name.orEmpty()) + it.joinPhrase.orEmpty() }
+                    ?.trim()
+                    ?.takeIf(String::isNotBlank)
+                    ?: candidate.artistName
             )
+            if (candidate == best) selected = hydratedCandidate
+            val orderedReleases = orderReleases(recordingWithReleases.releases.orEmpty(), cleanAlbum)
+            val plausibleReleases = if (cleanAlbum.isNullOrBlank()) orderedReleases else orderedReleases.filter {
+                similarity(cleanAlbum, it.title.orEmpty()) >= MIN_RELEASE_SIMILARITY
+            }
+            for (release in plausibleReleases.take(MAX_RELEASES_TO_CHECK)) {
+                val releaseId = release.id?.takeIf(String::isNotBlank) ?: continue
+                val file = fetchCover(releaseId) ?: continue
+                selected = hydratedCandidate
+                selectedRelease = release
+                cover = file
+                break
+            }
+            if (cover != null) break
         }
-
-        // Intento 1: consulta exacta con título y artista
-        var response = trySearch(t, a, limit = 15)
-        var recordings = response?.recordings.orEmpty()
-
-        // Intento 2: si no hay resultados, relajar la búsqueda (solo título o artista)
-        if (recordings.isEmpty()) {
-            val relaxedQuery = buildRelaxedQuery(t, a)
-            response = trySearchRaw(relaxedQuery, limit = 15)
-            recordings = response?.recordings.orEmpty()
+        if (selectedRelease == null) {
+            val releases = orderReleases(selected.recording.releases.orEmpty(), cleanAlbum)
+            selectedRelease = if (cleanAlbum.isNullOrBlank()) releases.firstOrNull() else releases.firstOrNull {
+                similarity(cleanAlbum, it.title.orEmpty()) >= MIN_RELEASE_SIMILARITY
+            }
         }
-
-        if (recordings.isEmpty()) return null
-
-        // Elegir la mejor grabación (mayor score)
-        val bestRecording = recordings.maxByOrNull { it.score ?: 0.0 } ?: return null
-
-        val mbArtist = bestRecording.artistCredit?.firstOrNull()?.name?.trim()?.takeIf { it.isNotBlank() }
-        val releases = bestRecording.releases.orEmpty()
-
-        // Buscar portada entre los releases ordenados por relevancia
-        val (artFile, chosenRelease) = findCoverArtAmongReleases(releases, albumNorm)
-
-        val albumTitle = chosenRelease?.title?.trim()?.takeIf { it.isNotBlank() }
-            ?: releases.firstOrNull()?.title?.trim()?.takeIf { it.isNotBlank() }
-
-        val artUri = artFile?.let { Uri.fromFile(it).toString() }
 
         val result = FetchedTrackMetadata(
-            albumArtUriString = artUri,
-            artistDisplayName = mbArtist,
-            albumTitle = albumTitle
+            albumArtUriString = cover?.let { Uri.fromFile(it).toString() },
+            artistDisplayName = selected.artistName?.let(MetadataCleaner::cleanArtistName),
+            albumTitle = selectedRelease?.title?.let(MetadataCleaner::cleanAlbumName)?.takeIf(String::isNotBlank)
         )
-        metadataCache.put(
-            cacheKey,
-            CachedMeta(result.albumArtUriString, result.artistDisplayName, result.albumTitle)
-        )
+        metadataCache.put(key, CachedMeta(result, System.currentTimeMillis() + MATCH_TTL_MS))
         return result
     }
 
-    /** Limpia títulos de sufijos como (Official Video), [HD], etc. */
-    private fun cleanTitle(raw: String): String {
-        return raw.replace(Regex("\\(.*?(Official|Audio|Video|Lyrics).*?\\)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[.*?(Official|Audio|Video|Lyrics).*?\\]", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*-\\s*(Official|Audio|Video|Lyrics).*$", RegexOption.IGNORE_CASE), "")
-            .trim()
+    private fun rank(
+        recording: MbRecordingJson,
+        title: String,
+        artist: String,
+        album: String?
+    ): RankedRecording? {
+        val titleScore = similarity(title, MetadataCleaner.cleanTrackTitle(recording.title.orEmpty()))
+        if (titleScore < MIN_TITLE_SIMILARITY) return null
+
+        val credit = recording.artistCredit.orEmpty().joinToString("") {
+            (it.name ?: it.artist?.name.orEmpty()) + it.joinPhrase.orEmpty()
+        }.trim().takeIf(String::isNotBlank)
+        val artistKnown = !isUnknown(artist)
+        val artistScore = if (!artistKnown) 0.7 else credit?.let { similarity(artist, it) } ?: 0.0
+        if (artistKnown && artistScore < MIN_ARTIST_SIMILARITY) return null
+
+        val albumScore = album?.let { expected ->
+            recording.releases.orEmpty().maxOfOrNull { similarity(expected, it.title.orEmpty()) } ?: 0.0
+        } ?: 0.0
+        val confidence = titleScore * 0.52 + artistScore * 0.28 +
+            ((recording.score ?: 0.0).coerceIn(0.0, 100.0) / 100.0) * 0.12 +
+            albumScore * if (album != null) 0.08 else 0.0
+        if (confidence < MIN_CONFIDENCE) return null
+        return RankedRecording(recording, credit, confidence)
     }
 
-    /** Elimina sufijos como " - Topic", "VEVO", etc. */
-    private fun cleanArtist(raw: String): String {
-        return raw.replace(Regex("\\s*-\\s*Topic\\s*$", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*VEVO\\s*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s*-\\s*$"), "")
-            .trim()
+    private fun recordingQuery(title: String, artist: String, album: String?, quoted: Boolean): String {
+        val titleValue = escapeLucene(title).let { if (quoted) "\"$it\"" else it }
+        return buildString {
+            append("recording:$titleValue")
+            if (!isUnknown(artist)) append(" AND artist:\"${escapeLucene(artist)}\"")
+            if (!album.isNullOrBlank()) append(" AND release:\"${escapeLucene(album)}\"")
+        }
     }
 
-    private suspend fun trySearch(title: String, artist: String, limit: Int): MbRecordingSearchResponse? {
-        val query = buildRecordingQuery(title, artist)
-        return trySearchRaw(query, limit)
-    }
-
-    private suspend fun trySearchRaw(query: String, limit: Int): MbRecordingSearchResponse? {
+    private suspend fun lookupRecording(id: String): MbRecordingJson? {
+        if (id.isBlank()) return null
         return try {
-            throttleMusicBrainz()
-            musicBrainzApi.searchRecording(query = query, fmt = "json", limit = limit)
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    /**
-     * Itera sobre los releases (ordenados por preferencia) y descarga la primera portada
-     * que realmente exista en Cover Art Archive.
-     */
-    private suspend fun findCoverArtAmongReleases(
-        releases: List<MbReleaseJson>,
-        albumHint: String?
-    ): Pair<File?, MbReleaseJson?> {
-        val ordered = orderReleasesForCover(releases, albumHint)
-        for (rel in ordered) {
-            val releaseId = rel.id ?: continue
-            val coverFile = downloadCoverIfExists(releaseId)
-            if (coverFile != null) {
-                return Pair(coverFile, rel)
-            }
-        }
-        return Pair(null, null)
-    }
-
-    private suspend fun downloadCoverIfExists(releaseId: String): File? {
-        val cacheFile = File(coverArtDir, "mb_$releaseId.jpg")
-        if (cacheFile.exists() && cacheFile.length() > 0) {
-            return cacheFile
-        }
-        val url = "https://coverartarchive.org/release/$releaseId/front"
-        val bytes = fetchUrlBytes(url) ?: return null
-        if (bytes.isEmpty()) return null
-        try {
-            cacheFile.writeBytes(bytes)
-            return cacheFile
-        } catch (e: Exception) {
-            return null
-        }
-    }
-
-    private fun orderReleasesForCover(
-        releases: List<MbReleaseJson>,
-        albumHint: String?
-    ): List<MbReleaseJson> {
-        if (releases.isEmpty()) return releases
-        val hint = albumHint?.lowercase()?.trim()?.takeIf { it.isNotBlank() }
-        return releases.sortedWith(
-            compareBy(
-                { rel ->
-                    when {
-                        rel.status?.equals("Official", ignoreCase = true) == true -> 0
-                        rel.status?.equals("Promotion", ignoreCase = true) == true -> 1
-                        else -> 2
-                    }
-                },
-                { rel ->
-                    val titleLower = rel.title?.lowercase().orEmpty()
-                    when {
-                        hint == null -> 1
-                        titleLower == hint -> 0
-                        titleLower.contains(hint) || hint.contains(titleLower) -> 1
-                        else -> 2
-                    }
-                },
-                { rel -> rel.id?.isNotBlank() == true } // Preferir los que tienen ID
-            )
-        )
-    }
-
-    private suspend fun throttleMusicBrainz() {
-        mbMutex.withLock {
-            val now = System.currentTimeMillis()
-            val elapsed = now - lastMusicBrainzRequestAt
-            if (lastMusicBrainzRequestAt > 0L && elapsed < MB_MIN_INTERVAL_MS) {
-                delay(MB_MIN_INTERVAL_MS - elapsed)
-            }
-            lastMusicBrainzRequestAt = System.currentTimeMillis()
-        }
-    }
-
-    private suspend fun fetchUrlBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
-        try {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", userAgent)
-                .build()
-            okHttp.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext null
-                response.body?.bytes()
+            mbMutex.withLock {
+                val remaining = MIN_MUSICBRAINZ_INTERVAL_MS - (System.currentTimeMillis() - lastMusicBrainzRequestAt)
+                if (lastMusicBrainzRequestAt != 0L && remaining > 0L) delay(remaining)
+                lastMusicBrainzRequestAt = System.currentTimeMillis()
+                api.lookupRecording(id, "releases+artist-credits", "json")
             }
         } catch (_: Exception) {
             null
         }
     }
 
+    private suspend fun search(query: String): MbRecordingSearchResponse? = try {
+        mbMutex.withLock {
+            val remaining = MIN_MUSICBRAINZ_INTERVAL_MS - (System.currentTimeMillis() - lastMusicBrainzRequestAt)
+            if (lastMusicBrainzRequestAt != 0L && remaining > 0L) delay(remaining)
+            lastMusicBrainzRequestAt = System.currentTimeMillis()
+            api.searchRecording(query = query, format = "json", limit = 30)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun orderReleases(releases: List<MbReleaseJson>, albumHint: String?): List<MbReleaseJson> {
+        val hint = albumHint.orEmpty()
+        return releases.sortedWith(
+            compareBy<MbReleaseJson>(
+                { if (hint.isBlank()) 0.0 else 1.0 - similarity(hint, it.title.orEmpty()) },
+                {
+                    when {
+                        it.status.equals("Official", true) -> 0
+                        it.status.equals("Promotion", true) -> 1
+                        else -> 2
+                    }
+                },
+                {
+                    when (it.releaseGroup?.primaryType?.lowercase()) {
+                        "album" -> 0
+                        "ep" -> 1
+                        "single" -> 2
+                        else -> 3
+                    }
+                },
+                { it.date.orEmpty() }
+            )
+        )
+    }
+
+    private suspend fun fetchCover(releaseId: String): File? = withContext(Dispatchers.IO) {
+        val id = releaseId.filter { it.isLetterOrDigit() || it == '-' }
+        if (id.isBlank() || id in missingCoverIds) return@withContext null
+        val destination = File(coverArtDir, "mb_$id.img")
+        if (destination.isFile && destination.length() > 0) return@withContext destination
+
+        val request = Request.Builder()
+            .url("https://coverartarchive.org/release/$id/front-500")
+            .get()
+            .build()
+        try {
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    if (response.code == 404) missingCoverIds.add(id)
+                    return@withContext null
+                }
+                val body = response.body ?: return@withContext null
+                if (body.contentType()?.type != "image") {
+                    missingCoverIds.add(id)
+                    return@withContext null
+                }
+                val bytes = readBounded(body.byteStream()) ?: return@withContext null
+                if (!isImage(bytes)) {
+                    missingCoverIds.add(id)
+                    return@withContext null
+                }
+                val temp = File(coverArtDir, "mb_$id.tmp")
+                temp.writeBytes(bytes)
+                if (destination.exists()) destination.delete()
+                if (!temp.renameTo(destination)) {
+                    temp.delete()
+                    return@withContext null
+                }
+                destination
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readBounded(input: java.io.InputStream): ByteArray? {
+        input.use { stream ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > MAX_COVER_BYTES) return null
+                output.write(buffer, 0, count)
+            }
+            return output.toByteArray()
+        }
+    }
+
+    private fun isImage(data: ByteArray): Boolean =
+        data.size >= 8 &&
+            ((data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte()) ||
+                (data[0] == 0x89.toByte() && data[1] == 0x50.toByte() &&
+                    data[2] == 0x4E.toByte() && data[3] == 0x47.toByte()) ||
+                (data[0] == 'R'.code.toByte() && data[1] == 'I'.code.toByte() &&
+                    data[2] == 'F'.code.toByte() && data[3] == 'F'.code.toByte()))
+
+    private fun similarity(left: String, right: String): Double {
+        val a = MetadataCleaner.normalizedForMatch(left)
+        val b = MetadataCleaner.normalizedForMatch(right)
+        if (a.isBlank() || b.isBlank()) return 0.0
+        if (a == b) return 1.0
+        val contains = if (a.contains(b) || b.contains(a)) minOf(a.length, b.length).toDouble() / max(a.length, b.length) else 0.0
+        val first = a.split(' ').toSet()
+        val second = b.split(' ').toSet()
+        val union = first union second
+        val overlap = if (union.isEmpty()) 0.0 else (first intersect second).size.toDouble() / union.size
+        val edit = 1.0 - levenshtein(a, b).toDouble() / max(a.length, b.length)
+        return max(contains, max(overlap, edit))
+    }
+
+    private fun levenshtein(a: String, b: String): Int {
+        var previous = IntArray(b.length + 1) { it }
+        for (i in a.indices) {
+            val current = IntArray(b.length + 1)
+            current[0] = i + 1
+            for (j in b.indices) {
+                val replace = previous[j] + if (a[i] == b[j]) 0 else 1
+                current[j + 1] = minOf(previous[j + 1] + 1, current[j] + 1, replace)
+            }
+            previous = current
+        }
+        return previous[b.length]
+    }
+
+    private fun isUnknown(value: String): Boolean =
+        MetadataCleaner.normalizedForMatch(value) in UNKNOWN_VALUES
+
     private fun isNetworkAvailable(): Boolean {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val manager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = manager.activeNetwork ?: return false
+        return manager.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     }
 
-    private fun cacheKey(title: String, artist: String, album: String?): String =
-        "${title.lowercase()}|${artist.lowercase()}|${album?.lowercase().orEmpty()}"
-
-    private fun buildRecordingQuery(title: String, artist: String): String {
-        val et = escapeLucene(title)
-        val ea = escapeLucene(artist)
-        return "recording:\"$et\" AND artist:\"$ea\""
-    }
-
-    private fun buildRelaxedQuery(title: String, artist: String): String {
-        // Si el título contiene guion, extraer solo la parte izquierda (a menudo el título real)
-        val simpleTitle = title.split(" - ").first().trim()
-        return "recording:\"${escapeLucene(simpleTitle)}\" OR artist:\"${escapeLucene(artist)}\""
-    }
-
-    private fun escapeLucene(s: String): String =
-        s.replace("\\", "\\\\").replace("\"", "\\\"")
+    private fun escapeLucene(value: String): String =
+        value.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("+", "\\+")
+            .replace("-", "\\-")
+            .replace(":", "\\:")
+            .replace("(", "\\(")
+            .replace(")", "\\)")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .replace("{", "\\{")
+            .replace("}", "\\}")
+            .replace("~", "\\~")
+            .replace("*", "\\*")
+            .replace("?", "\\?")
+            .replace("^", "\\^")
 
     companion object {
-        private const val MB_MIN_INTERVAL_MS = 1_200L
+        const val MIN_MUSICBRAINZ_INTERVAL_MS = 1_100L
+        const val MAX_RECORDING_CANDIDATES = 5
+        const val MAX_RELEASES_TO_CHECK = 3
+        const val MAX_COVER_BYTES = 8 * 1024 * 1024
+        const val MIN_TITLE_SIMILARITY = 0.68
+        const val MIN_ARTIST_SIMILARITY = 0.40
+        const val MIN_RELEASE_SIMILARITY = 0.62
+        const val MIN_CONFIDENCE = 0.53
+        const val MATCH_TTL_MS = 7L * 24 * 60 * 60 * 1000
+        const val NO_MATCH_TTL_MS = 12L * 60 * 60 * 1000
+        val UNKNOWN_VALUES = setOf("", "unknown", "desconocido", "artista desconocido")
 
         @Volatile
         private var instance: MetadataFetcher? = null
@@ -302,19 +374,23 @@ class MetadataFetcher private constructor(private val appContext: Context) {
     }
 }
 
-// Interfaces Retrofit (igual que antes)
 private interface MusicBrainzApi {
+    @GET("recording/{id}")
+    suspend fun lookupRecording(
+        @Path("id") id: String,
+        @Query("inc") includes: String,
+        @Query("fmt") format: String
+    ): MbRecordingJson
+
     @GET("recording")
     suspend fun searchRecording(
         @Query("query") query: String,
-        @Query("fmt") fmt: String,
+        @Query("fmt") format: String,
         @Query("limit") limit: Int
     ): MbRecordingSearchResponse
 }
 
-private data class MbRecordingSearchResponse(
-    val recordings: List<MbRecordingJson>?
-)
+private data class MbRecordingSearchResponse(val recordings: List<MbRecordingJson>?)
 
 private data class MbRecordingJson(
     val id: String?,
@@ -327,9 +403,19 @@ private data class MbRecordingJson(
 private data class MbReleaseJson(
     val id: String?,
     val title: String?,
-    val status: String? = null
+    val status: String? = null,
+    val date: String? = null,
+    @SerializedName("release-group") val releaseGroup: MbReleaseGroupJson? = null
+)
+
+private data class MbReleaseGroupJson(
+    @SerializedName("primary-type") val primaryType: String? = null
 )
 
 private data class MbArtistCreditJson(
-    val name: String?
+    val name: String?,
+    @SerializedName("joinphrase") val joinPhrase: String? = null,
+    val artist: MbArtistJson? = null
 )
+
+private data class MbArtistJson(val name: String?)

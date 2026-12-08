@@ -11,17 +11,26 @@ import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.ui.Modifier
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.reproductormusica.services.DownloadService
 import com.example.reproductormusica.services.MusicService
 import com.example.reproductormusica.ui.screens.*
+import com.example.reproductormusica.ui.components.MiniPlayerBar
 import com.example.reproductormusica.ui.theme.ReproductorMusicaTheme
+import com.example.reproductormusica.utils.AlbumCoverColorExtractor
+import com.example.reproductormusica.utils.AlbumCoverPalette
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,26 +87,44 @@ class MainActivity : ComponentActivity() {
             bindService(intent, downloadConnection, Context.BIND_AUTO_CREATE)
         }
 
-        val permissions = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.READ_MEDIA_AUDIO)
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            permissions.add(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        if (permissions.isNotEmpty()) {
-            requestPermissionLauncher.launch(permissions.toTypedArray())
+            requestPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         }
 
         setContent {
-            ReproductorMusicaTheme {
+            val mainViewModel: MainViewModel = viewModel()
+            val currentSong by mainViewModel.currentSong.collectAsState()
+            var coverPalette by remember { mutableStateOf<AlbumCoverPalette?>(null) }
+            LaunchedEffect(currentSong?.albumArtUriString) {
+                coverPalette = AlbumCoverColorExtractor.extract(this@MainActivity, currentSong?.albumArtUri)
+            }
+            val preferences = remember { getSharedPreferences("app_prefs", Context.MODE_PRIVATE) }
+            var themeMode by rememberSaveable {
+                mutableStateOf(preferences.getString("theme_mode", "system") ?: "system")
+            }
+            var greenAccent by rememberSaveable {
+                mutableStateOf(preferences.getBoolean("green_accent", true))
+            }
+            val isDarkTheme = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            ReproductorMusicaTheme(
+                darkTheme = isDarkTheme,
+                greenAccent = greenAccent,
+                coverPalette = coverPalette
+            ) {
                 val navController = rememberNavController()
-                val mainViewModel: MainViewModel = viewModel()
                 val downloadViewModel: DownloadViewModel = viewModel()
                 val playlistViewModel: PlaylistViewModel = viewModel()
 
                 val musicService = musicServiceState.value
                 val downloadReady by downloadServiceReady.collectAsState()
+                val isPlaying by mainViewModel.isPlaying.collectAsState()
+                val playbackPosition by mainViewModel.playbackPosition.collectAsState()
+                val playbackDuration by mainViewModel.duration.collectAsState()
+                val currentDestination by navController.currentBackStackEntryAsState()
                 val scope = rememberCoroutineScope()
 
                 LaunchedEffect(Unit) {
@@ -129,7 +156,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                NavHost(navController = navController, startDestination = "main") {
+                Scaffold(
+                    bottomBar = {
+                        val song = currentSong
+                        if (song != null && currentDestination?.destination?.route != "player") {
+                            MiniPlayerBar(
+                                song = song,
+                                isPlaying = isPlaying,
+                                positionMs = playbackPosition,
+                                durationMs = playbackDuration,
+                                onPlayPause = mainViewModel::playPause,
+                                onNext = mainViewModel::playNext,
+                                onPrevious = mainViewModel::playPrevious,
+                                onBarClick = { navController.navigate("player") },
+                                modifier = Modifier
+                            )
+                        }
+                    }
+                ) { scaffoldPadding ->
+                    NavHost(
+                        navController = navController,
+                        startDestination = "main",
+                        modifier = Modifier.padding(scaffoldPadding)
+                    ) {
                     composable("main") {
                         MainScreen(
                             viewModel = mainViewModel,
@@ -138,6 +187,16 @@ class MainActivity : ComponentActivity() {
                             onNavigateToDownload = { navController.navigate("download") },
                             onNavigateToPlaylistDetail = { playlistId ->
                                 navController.navigate("playlist/$playlistId")
+                            },
+                            themeMode = themeMode,
+                            greenAccent = greenAccent,
+                            onThemeModeChange = { mode ->
+                                themeMode = mode
+                                preferences.edit().putString("theme_mode", mode).apply()
+                            },
+                            onGreenAccentChange = { enabled ->
+                                greenAccent = enabled
+                                preferences.edit().putBoolean("green_accent", enabled).apply()
                             }
                         )
                     }
@@ -168,6 +227,7 @@ class MainActivity : ComponentActivity() {
                             onBack = { navController.popBackStack() }
                         )
                     }
+                }
                 }
             }
         }

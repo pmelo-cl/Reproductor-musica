@@ -4,7 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -14,6 +15,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,14 +44,11 @@ fun PlaylistListScreen(
     var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
     var playlistToRename by remember { mutableStateOf<Playlist?>(null) }
     var playlistForCover by remember { mutableStateOf<Playlist?>(null) }
-    var newName by remember { mutableStateOf("") }
-    var searchActive by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var newName by rememberSaveable { mutableStateOf("") }
+    var searchActive by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
 
-    val sortedPlaylists = playlistsWithSongs.sortedWith(
-        compareBy<PlaylistWithSongs> { it.playlist.name != "Canciones disponibles" }
-            .thenBy { it.playlist.name }
-    )
+    val sortedPlaylists = playlistsWithSongs
 
     val filteredPlaylists = remember(sortedPlaylists, searchQuery) {
         if (searchQuery.isBlank()) sortedPlaylists
@@ -139,9 +138,14 @@ fun PlaylistListScreen(
                 contentPadding = PaddingValues(bottom = 80.dp)
             ) {
                 items(filteredPlaylists, key = { it.playlist.id }) { pw ->
+                    val playlistIndex = playlistsWithSongs.indexOfFirst { it.playlist.id == pw.playlist.id }
                     PlaylistItem(
                         playlistWithSongs = pw,
                         onClick = { onNavigateToPlaylist(pw.playlist.id) },
+                        onMoveUp = { playlistViewModel.movePlaylist(pw.playlist.id, -1) },
+                        onMoveDown = { playlistViewModel.movePlaylist(pw.playlist.id, 1) },
+                        canMoveUp = playlistIndex > 1,
+                        canMoveDown = playlistIndex in 1 until playlistsWithSongs.lastIndex,
                         onRename = {
                             newName = pw.playlist.name
                             playlistToRename = pw.playlist
@@ -157,7 +161,7 @@ fun PlaylistListScreen(
 
     playlistToRename?.let { pl ->
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = { playlistToRename = null },
             title = { Text("Renombrar playlist") },
             text = {
                 OutlinedTextField(
@@ -172,6 +176,7 @@ fun PlaylistListScreen(
                 TextButton(
                     onClick = {
                         playlistViewModel.renamePlaylist(pl, newName.trim())
+                        playlistToRename = null
                     },
                     enabled = newName.isNotBlank()
                 ) {
@@ -179,30 +184,32 @@ fun PlaylistListScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { }) { Text("Cancelar") }
+                TextButton(onClick = { playlistToRename = null }) { Text("Cancelar") }
             }
         )
     }
 
     playlistToDelete?.let { pl ->
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = { playlistToDelete = null },
             title = { Text("Eliminar playlist") },
             text = { Text("¿Eliminar '${pl.name}'? Las canciones no se borrarán.") },
             confirmButton = {
                 TextButton(onClick = {
                     playlistViewModel.deletePlaylist(pl)
+                    playlistToDelete = null
                 }) {
                     Text("Eliminar", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { }) { Text("Cancelar") }
+                TextButton(onClick = { playlistToDelete = null }) { Text("Cancelar") }
             }
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlaylistItem(
     playlistWithSongs: PlaylistWithSongs,
@@ -210,17 +217,21 @@ private fun PlaylistItem(
     onRename: () -> Unit,
     onChangeCover: () -> Unit,
     onDelete: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
     isPlaying: Boolean
 ) {
     val pl = playlistWithSongs.playlist
     val isDefault = pl.name == "Canciones disponibles"
-    var menuExpanded by remember { mutableStateOf(false) }
+    var menuExpanded by rememberSaveable { mutableStateOf(false) }
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = { if (!isDefault) onRename() }),
         colors = CardDefaults.cardColors(
             containerColor = if (isPlaying)
                 MaterialTheme.colorScheme.primaryContainer
@@ -289,6 +300,18 @@ private fun PlaylistItem(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Mover arriba") },
+                            leadingIcon = { Icon(Icons.Default.ArrowUpward, null) },
+                            enabled = canMoveUp,
+                            onClick = { menuExpanded = false; onMoveUp() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Mover abajo") },
+                            leadingIcon = { Icon(Icons.Default.ArrowDownward, null) },
+                            enabled = canMoveDown,
+                            onClick = { menuExpanded = false; onMoveDown() }
+                        )
                         DropdownMenuItem(
                             text = { Text("Renombrar") },
                             leadingIcon = { Icon(Icons.Default.Edit, null) },

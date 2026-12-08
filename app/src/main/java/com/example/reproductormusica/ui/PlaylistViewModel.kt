@@ -19,9 +19,20 @@ class PlaylistViewModel(application: Application) : AndroidViewModel(application
     private val repository = PlaylistRepository(database.playlistDao())
     private val prefs = application.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
 
+    private val _playlistOrder = MutableStateFlow(
+        prefs.getString(PLAYLIST_ORDER_KEY, "").orEmpty()
+            .split(',').mapNotNull(String::toLongOrNull)
+    )
+
     val playlistsWithSongs: StateFlow<List<PlaylistWithSongs>> =
-        repository.getAllPlaylistsWithSongs()
-            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        combine(repository.getAllPlaylistsWithSongs(), _playlistOrder) { playlists, order ->
+            val positions = order.withIndex().associate { it.value to it.index }
+            playlists.sortedWith(
+                compareBy<PlaylistWithSongs> { it.playlist.name != DEFAULT_PLAYLIST_NAME }
+                    .thenBy { positions[it.playlist.id] ?: Int.MAX_VALUE }
+                    .thenBy { it.playlist.name.lowercase() }
+            )
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _selectedPlaylistId = MutableStateFlow<Long?>(null)
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -60,6 +71,18 @@ class PlaylistViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { repository.updatePlaylistCover(playlist, coverUri) }
     }
 
+    fun movePlaylist(playlistId: Long, direction: Int) {
+        val ids = playlistsWithSongs.value.map { it.playlist.id }.toMutableList()
+        val index = ids.indexOf(playlistId)
+        val target = index + direction
+        if (index <= 0 || target <= 0 || target !in ids.indices) return
+        val current = ids[index]
+        ids[index] = ids[target]
+        ids[target] = current
+        _playlistOrder.value = ids
+        prefs.edit().putString(PLAYLIST_ORDER_KEY, ids.joinToString(",")).apply()
+    }
+
     fun deletePlaylist(playlist: Playlist) {
         viewModelScope.launch { repository.deletePlaylist(playlist) }
     }
@@ -92,6 +115,11 @@ class PlaylistViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    companion object {
+        private const val PLAYLIST_ORDER_KEY = "playlist_order"
+        private const val DEFAULT_PLAYLIST_NAME = "Canciones disponibles"
     }
 
     suspend fun cleanupDefaultPlaylistIfEmpty() {

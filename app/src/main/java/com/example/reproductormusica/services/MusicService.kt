@@ -1,44 +1,143 @@
 package com.example.reproductormusica.services
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.os.Binder
-import android.os.Build
 import android.os.IBinder
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import com.example.reproductormusica.R
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaLibraryService.LibraryParams
+import androidx.media3.session.LibraryResult
+import com.example.reproductormusica.data.database.AppDatabase
 import com.example.reproductormusica.models.Song
-import com.example.reproductormusica.ui.MainActivity
-import kotlinx.coroutines.*
-import androidx.media3.common.PlaybackException
+import com.google.common.util.concurrent.Futures
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
-class MusicService : Service() {
+class MusicService : MediaLibraryService() {
     private val binder = LocalBinder()
     private lateinit var player: ExoPlayer
-    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var librarySession: MediaLibrarySession? = null
+    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var currentSong: Song? = null
     private var songQueue: List<Song> = emptyList()
-    private var currentIndex = -1
-
+    private var librarySongs: List<Song> = emptyList()
     private var repeatMode = Player.REPEAT_MODE_OFF
-    private var shuffleMode = false
-    private val playbackHistory = mutableListOf<Song>()
 
     var onPlaybackStateChanged: ((Boolean) -> Unit)? = null
     var onSongChanged: ((Song) -> Unit)? = null
+    var onShuffleModeChanged: ((Boolean) -> Unit)? = null
+    var onRepeatModeChanged: ((Int) -> Unit)? = null
 
     inner class LocalBinder : Binder() {
         fun getService(): MusicService = this@MusicService
+    }
+
+    private val libraryCallback = object : MediaLibrarySession.Callback {
+        override fun onSetMediaItems(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            mediaItems: List<MediaItem>,
+            startIndex: Int,
+            startPositionMs: Long
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val requestedItem = mediaItems.getOrNull(startIndex.coerceAtLeast(0)) ?: mediaItems.firstOrNull()
+            val requestedId = requestedItem?.mediaId
+            val libraryIndex = librarySongs.indexOfFirst { it.id.toString() == requestedId }
+            if (libraryIndex < 0) {
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(mediaItems, startIndex, startPositionMs)
+                )
+            }
+            songQueue = librarySongs
+            val queueItems = librarySongs.map(::toMediaItem)
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(queueItems, libraryIndex, startPositionMs)
+            )
+        }
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val root = MediaItem.Builder()
+                .setMediaId(ROOT_ID)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle("Biblioteca")
+                        .setIsBrowsable(true)
+                        .setIsPlayable(false)
+                        .build()
+                )
+                .build()
+            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            parentId: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val children = if (parentId == ROOT_ID) {
+                librarySongs.map(::toMediaItem)
+                    .drop(page * pageSize)
+                    .take(pageSize)
+            } else emptyList()
+            return Futures.immediateFuture(
+                LibraryResult.ofItemList(com.google.common.collect.ImmutableList.copyOf(children), params)
+            )
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val song = librarySongs.firstOrNull { it.id.toString() == mediaId }
+                ?: return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
+            return Futures.immediateFuture(LibraryResult.ofItem(toMediaItem(song), null))
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> {
+            return Futures.immediateFuture(LibraryResult.ofVoid())
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val results = librarySongs.filter {
+                it.title.contains(query, ignoreCase = true) ||
+                    it.artist.contains(query, ignoreCase = true) ||
+                    (it.album?.contains(query, ignoreCase = true) == true)
+            }.drop(page * pageSize).take(pageSize).map(::toMediaItem)
+            return Futures.immediateFuture(
+                LibraryResult.ofItemList(com.google.common.collect.ImmutableList.copyOf(results), params)
+            )
+        }
     }
 
     override fun onCreate() {
@@ -47,159 +146,138 @@ class MusicService : Service() {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 onPlaybackStateChanged?.invoke(isPlaying)
-                updateNotification()
             }
+
+            override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+                onShuffleModeChanged?.invoke(shuffleModeEnabled)
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                this@MusicService.repeatMode = repeatMode
+                onRepeatModeChanged?.invoke(repeatMode)
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                mediaItem?.mediaId?.toLongOrNull()?.let { id ->
-                    val song = songQueue.find { it.id == id }
-                    if (song != null) {
-                        currentSong = song
-                        currentIndex = songQueue.indexOf(song)
-                        onSongChanged?.invoke(song)
-                        updateNotification()
-                    }
+                val song = mediaItem?.mediaId?.toLongOrNull()
+                    ?.let { id -> songQueue.firstOrNull { it.id == id } ?: librarySongs.firstOrNull { it.id == id } }
+                if (song != null) {
+                    currentSong = song
+                    onSongChanged?.invoke(song)
                 }
             }
+
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) {
-                    handleSongEnd()
-                }
+                if (state == Player.STATE_IDLE) onPlaybackStateChanged?.invoke(false)
             }
-            override fun onPlayerError(error: PlaybackException) {
-                Log.e("MusicService", "ExoPlayer error", error)
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                Log.e("MusicService", "Error al reproducir", error)
             }
         })
-    }
-
-    private fun handleSongEnd() {
-        when {
-            repeatMode == Player.REPEAT_MODE_ONE -> {
-                player.seekTo(0)
-                player.play()
-            }
-            shuffleMode -> playRandomNext()
-            else -> playNext()
-        }
-    }
-
-    private fun playRandomNext() {
-        val candidates = songQueue.filter { it.id != currentSong?.id }
-        if (candidates.isNotEmpty()) {
-            currentSong?.let { playbackHistory.add(it) }
-            val next = candidates.random()
-            playSong(next)
-        }
-    }
-
-    override fun onBind(intent: Intent?): IBinder = binder
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        intent?.action?.let { action ->
-            when (action) {
-                ACTION_PLAY -> player.play()
-                ACTION_PAUSE -> player.pause()
-                ACTION_NEXT -> playNext()
-                ACTION_PREVIOUS -> playPrevious()
-                ACTION_STOP -> stop()
+        librarySession = MediaLibrarySession.Builder(this, player, libraryCallback).build()
+        serviceScope.launch {
+            AppDatabase.getDatabase(this@MusicService).songDao().getAllSongs().collect { songs ->
+                librarySongs = songs
+                if (songQueue.isEmpty()) setQueue(songs)
+                else librarySession?.notifyChildrenChanged(ROOT_ID, songs.size, null)
             }
         }
-        return START_STICKY
     }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? =
+        librarySession
+
+    override fun onBind(intent: Intent?): IBinder? {
+        return when (intent?.action) {
+            "androidx.media3.session.MediaLibraryService",
+            "android.media.browse.MediaBrowserService" -> super.onBind(intent)
+            else -> binder
+        }
+    }
+
+    private fun toMediaItem(song: Song): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(song.id.toString())
+            .setUri(song.uri)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(song.title)
+                    .setArtist(song.artist)
+                    .setAlbumTitle(song.album)
+                    .setArtworkUri(song.albumArtUri)
+                    .setIsBrowsable(false)
+                    .setIsPlayable(true)
+                    .build()
+            )
+            .build()
 
     fun setQueue(songs: List<Song>) {
-        songQueue = songs
-        playbackHistory.clear()
-        if (songs.isNotEmpty()) {
-            val mediaItems = songs.map { song ->
-                MediaItem.Builder()
-                    .setUri(song.uri)
-                    .setMediaId(song.id.toString())
-                    .build()
-            }
-            player.setMediaItems(mediaItems)
-            currentIndex = -1
-        } else {
+        val currentId = player.currentMediaItem?.mediaId
+        val position = player.currentPosition.coerceAtLeast(0L)
+        songQueue = songs.toList()
+        val items = songQueue.map(::toMediaItem)
+        if (items.isEmpty()) {
             player.clearMediaItems()
+            currentSong = null
+            return
         }
+        val currentIndex = items.indexOfFirst { it.mediaId == currentId }
+        if (currentIndex >= 0) {
+            player.setMediaItems(items, currentIndex, position)
+        } else if (player.mediaItemCount == 0) {
+            player.setMediaItems(items)
+        } else {
+            player.setMediaItems(items)
+        }
+        librarySession?.notifyChildrenChanged(ROOT_ID, librarySongs.size, null)
     }
 
     fun playSong(song: Song) {
         val index = songQueue.indexOfFirst { it.id == song.id }
-        if (index != -1) {
-            currentIndex = index
+        if (index >= 0) {
             player.seekToDefaultPosition(index)
-            player.prepare()
-            player.play()
-            currentSong = song
         } else {
-            currentSong = song
-            player.setMediaItem(MediaItem.fromUri(song.uri))
-            player.prepare()
-            player.play()
-            currentIndex = -1
+            songQueue = listOf(song)
+            player.setMediaItems(listOf(toMediaItem(song)))
         }
-        startForegroundServiceWithNotification()
+        currentSong = song
+        player.prepare()
+        player.play()
         onSongChanged?.invoke(song)
     }
 
     fun playPause() {
-        if (player.isPlaying) player.pause() else player.play()
+        if (player.isPlaying) player.pause() else {
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            player.play()
+        }
     }
 
     fun playNext() {
-        if (shuffleMode) {
-            playRandomNext()
-        } else {
-            if (songQueue.isNotEmpty() && currentIndex < songQueue.size - 1) {
-                currentIndex++
-                val nextSong = songQueue[currentIndex]
-                player.seekToDefaultPosition(currentIndex)
-                player.play()
-                currentSong = nextSong
-                onSongChanged?.invoke(nextSong)
-            } else {
-                if (repeatMode == Player.REPEAT_MODE_ALL) {
-                    currentIndex = 0
-                    val firstSong = songQueue.firstOrNull()
-                    if (firstSong != null) {
-                        player.seekToDefaultPosition(0)
-                        player.play()
-                        currentSong = firstSong
-                        onSongChanged?.invoke(firstSong)
-                    }
-                }
-            }
+        if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+        else if (repeatMode == Player.REPEAT_MODE_ALL && player.mediaItemCount > 0) {
+            player.seekToDefaultPosition(0)
+            player.play()
         }
     }
 
     fun playPrevious() {
-        if (shuffleMode && playbackHistory.isNotEmpty()) {
-            val previous = playbackHistory.removeLast()
-            playSong(previous)
-        } else {
-            if (songQueue.isNotEmpty() && currentIndex > 0) {
-                currentIndex--
-                val prevSong = songQueue[currentIndex]
-                player.seekToDefaultPosition(currentIndex)
-                player.play()
-                currentSong = prevSong
-                onSongChanged?.invoke(prevSong)
-            }
-        }
+        if (player.currentPosition > 3_000L) player.seekTo(0)
+        else if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
     }
 
-    fun seekTo(positionMs: Long) {
-        player.seekTo(positionMs)
-    }
-
+    fun seekTo(positionMs: Long) = player.seekTo(positionMs)
     fun getCurrentPosition(): Long = player.currentPosition
     fun getDuration(): Long = player.duration
     fun isPlaying(): Boolean = player.isPlaying
+    fun isShuffleModeEnabled(): Boolean = player.shuffleModeEnabled
+    fun repeatModeValue(): Int = player.repeatMode
+    fun currentSongValue(): Song? = currentSong
 
     fun stop() {
         player.stop()
         currentSong = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        onPlaybackStateChanged?.invoke(false)
     }
 
     fun setRepeatMode(mode: Int) {
@@ -208,95 +286,23 @@ class MusicService : Service() {
     }
 
     fun setShuffleMode(enabled: Boolean) {
-        shuffleMode = enabled
-        if (!enabled) playbackHistory.clear()
+        player.shuffleModeEnabled = enabled
     }
 
-    private fun startForegroundServiceWithNotification() {
-        val notification = createNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun updateNotification() {
-        val notification = createNotification()
-        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, notification)
-    }
-
-    private fun createNotification(): Notification {
-        val channelId = "music_playback_channel"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                channelId,
-                "Reproducción de música",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
-
-        val playPauseIcon = if (player.isPlaying)
-            android.R.drawable.ic_media_pause
-        else
-            android.R.drawable.ic_media_play
-
-        val playIntent = PendingIntent.getService(
-            this, 0,
-            Intent(this, MusicService::class.java).apply { action = ACTION_PLAY },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val pauseIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, MusicService::class.java).apply { action = ACTION_PAUSE },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val nextIntent = PendingIntent.getService(
-            this, 2,
-            Intent(this, MusicService::class.java).apply { action = ACTION_NEXT },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val prevIntent = PendingIntent.getService(
-            this, 3,
-            Intent(this, MusicService::class.java).apply { action = ACTION_PREVIOUS },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val contentIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, channelId)
-            .setContentTitle(currentSong?.title ?: "Reproduciendo")
-            .setContentText(currentSong?.artist ?: "")
-            .setSmallIcon(R.drawable.ic_music_note)
-            .setContentIntent(contentIntent)
-            .addAction(android.R.drawable.ic_media_previous, "Anterior", prevIntent)
-            .addAction(playPauseIcon, "Play/Pause", if (player.isPlaying) pauseIntent else playIntent)
-            .addAction(android.R.drawable.ic_media_next, "Siguiente", nextIntent)
-            .setStyle(androidx.media.app.NotificationCompat.MediaStyle()
-                .setShowActionsInCompactView(0, 1, 2))
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!player.isPlaying) stopSelf()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         serviceScope.cancel()
+        librarySession?.release()
         player.release()
+        librarySession = null
+        super.onDestroy()
     }
 
     companion object {
-        const val NOTIFICATION_ID = 101
+        private const val ROOT_ID = "music_root"
         const val ACTION_PLAY = "action_play"
         const val ACTION_PAUSE = "action_pause"
         const val ACTION_NEXT = "action_next"

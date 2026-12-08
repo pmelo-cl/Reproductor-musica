@@ -10,6 +10,7 @@ import com.example.reproductormusica.data.database.SongDao
 import com.example.reproductormusica.models.PlaylistDownloadOutcome
 import com.example.reproductormusica.models.Song
 import com.example.reproductormusica.utils.MetadataFetcher
+import com.example.reproductormusica.utils.MetadataCleaner
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -70,15 +71,16 @@ class DownloadRepository(
         val r = MediaMetadataRetriever()
         return try {
             r.setDataSource(file.absolutePath)
-            val t = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                ?.trim()?.takeIf { it.isNotBlank() } ?: fallbackTitle
-            val a = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                ?.trim()?.takeIf { it.isNotBlank() }
-                ?: r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
-                    ?.trim()?.takeIf { it.isNotBlank() }
-                ?: fallbackArtist
+            val t = MetadataCleaner.cleanTrackTitle(
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()?.takeIf { it.isNotBlank() } ?: fallbackTitle
+            )
+            val a = MetadataCleaner.cleanArtistName(
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)?.trim()?.takeIf { it.isNotBlank() }
+                    ?: fallbackArtist
+            )
             val album = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                ?.trim()?.takeIf { it.isNotBlank() }
+                ?.trim()?.takeIf { it.isNotBlank() }?.let(MetadataCleaner::cleanAlbumName)
             val duration = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
             val pic = r.embeddedPicture
@@ -107,14 +109,14 @@ class DownloadRepository(
         tagArtist: String,
         channelOrUploader: String
     ): Pair<String, String> {
-        val line = (if (tagTitle.isNotBlank()) tagTitle else rawLine).trim()
+        val line = MetadataCleaner.cleanTrackTitle(if (tagTitle.isNotBlank()) tagTitle else rawLine)
         if (tagArtist.isNotBlank() && tagArtist != channelOrUploader) {
-            return line to tagArtist
+            return MetadataCleaner.cleanTrackTitle(line) to MetadataCleaner.cleanArtistName(tagArtist)
         }
-        val m = Regex("^(.+?)\\s*-\\s*(.+)$").find(line) ?: return line to tagArtist
+        val m = Regex("^(.+?)\\s*-\\s*(.+)$").find(line) ?: return MetadataCleaner.cleanTrackTitle(line) to MetadataCleaner.cleanArtistName(tagArtist)
         val left = m.groupValues[1].trim()
         val right = m.groupValues[2].trim()
-        if (left.isBlank() || right.isBlank()) return line to tagArtist
+        if (left.isBlank() || right.isBlank()) return MetadataCleaner.cleanTrackTitle(line) to MetadataCleaner.cleanArtistName(tagArtist)
         val topicLike = left.endsWith("- Topic", ignoreCase = true) ||
             left.contains("VEVO", ignoreCase = true)
         val artist = if (topicLike) {
@@ -122,7 +124,7 @@ class DownloadRepository(
         } else {
             left
         }
-        return right to artist
+        return MetadataCleaner.cleanTrackTitle(right) to MetadataCleaner.cleanArtistName(artist)
     }
 
     private suspend fun applyOnlineMetadata(
@@ -131,15 +133,14 @@ class DownloadRepository(
         album: String?,
         existingArtUri: String?
     ): Triple<String?, String?, String?> {
-        if (existingArtUri != null) return Triple(existingArtUri, album, null)
-        if (!isNetworkAvailable()) return Triple(null, album, null)
+        if (!isNetworkAvailable()) return Triple(existingArtUri, album, null)
         return try {
             val meta = metadataFetcher.fetchTrackMetadata(title, artist, album)
                 ?: return Triple(null, album, null)
             Triple(
-                meta.albumArtUriString,
-                meta.albumTitle ?: album,
-                meta.artistDisplayName
+                meta.albumArtUriString ?: existingArtUri,
+                meta.albumTitle?.let(MetadataCleaner::cleanAlbumName) ?: album,
+                meta.artistDisplayName?.let(MetadataCleaner::cleanArtistName)
             )
         } catch (e: Exception) {
             Log.e("DownloadRepo", "Metadata: ${e.message}")
@@ -246,7 +247,8 @@ class DownloadRepository(
             initYoutubeDl()
 
             val downloadDir = context.getExternalFilesDir(null) ?: context.filesDir
-            val outputTemplate = "$downloadDir/%(title)s.%(ext)s"
+            val outputTemplate = "$downloadDir/%(title)s_%(id)s.%(ext)s"
+            val existingPaths = downloadDir.listFiles()?.filter { it.isFile }?.map { it.absolutePath }?.toSet().orEmpty()
 
             val infoRequest = YoutubeDLRequest(url)
             infoRequest.addOption("--dump-json")
@@ -278,7 +280,9 @@ class DownloadRepository(
             }
 
             val files = downloadDir.listFiles { file ->
-                audioExtensions.any { file.name.endsWith(it, ignoreCase = true) }
+                file.isFile &&
+                    audioExtensions.any { file.name.endsWith(".$it", ignoreCase = true) } &&
+                    file.absolutePath !in existingPaths
             }
             val downloadedFile = files?.maxByOrNull { it.lastModified() }
 
@@ -307,7 +311,8 @@ class DownloadRepository(
                     duration = tags.durationMs
                 )
                 val id = songDao.insert(song)
-                Result.success(song.copy(id = id))
+                if (id == -1L) Result.failure(Exception("Esta canción ya está en tu biblioteca"))
+                else Result.success(song.copy(id = id))
             } else {
                 Result.failure(Exception("No se encontró el archivo descargado"))
             }

@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +28,7 @@ import com.example.reproductormusica.R
 import com.example.reproductormusica.models.Song
 import com.example.reproductormusica.ui.MainViewModel
 import com.example.reproductormusica.ui.PlaylistViewModel
+import com.example.reproductormusica.ui.components.SongInfoEditorDialog
 import com.example.reproductormusica.utils.advancedMatch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,8 +63,6 @@ fun PlaylistDetailScreen(
     var songForEdit by remember { mutableStateOf<Song?>(null) }
     var songForArtChange by remember { mutableStateOf<Song?>(null) }
     var songForDelete by remember { mutableStateOf<Song?>(null) }
-    var editTitle by remember { mutableStateOf("") }
-    var editArtist by remember { mutableStateOf("") }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -120,23 +121,11 @@ fun PlaylistDetailScreen(
                             IconButton(onClick = { showAddSongsDialog = true }) {
                                 Icon(Icons.AutoMirrored.Filled.PlaylistAdd, "Añadir canciones")
                             }
-                            IconButton(onClick = { }) {
-                                Icon(Icons.Default.MoreVert, "Opciones")
-                            }
                         }
                     }
                 }
             )
         },
-        floatingActionButton = {
-            if (filteredSongs.isNotEmpty()) {
-                FloatingActionButton(onClick = {
-                    mainViewModel.playPlaylist(playlist.id, filteredSongs)
-                }) {
-                    Icon(Icons.Default.PlayArrow, "Reproducir playlist")
-                }
-            }
-        }
     ) { paddingValues ->
         Column(
             modifier = Modifier
@@ -188,6 +177,16 @@ fun PlaylistDetailScreen(
                 }
             }
 
+            if (filteredSongs.isNotEmpty()) {
+                Button(
+                    onClick = { mainViewModel.playPlaylist(playlist.id, songsInPlaylist) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Reproducir playlist")
+                }
+            }
             HorizontalDivider()
 
             if (filteredSongs.isEmpty()) {
@@ -204,8 +203,7 @@ fun PlaylistDetailScreen(
                         PlaylistSongRow(
                             song = song,
                             onPlay = {
-                                mainViewModel.playSong(song)
-                                mainViewModel.setQueue(filteredSongs)
+                                mainViewModel.playSongInQueue(song, songsInPlaylist, playlist.id)
                             },
                             onRemove = if (isDefaultPlaylist) null else { { songToRemove = song } },
                             showOptions = true,
@@ -251,40 +249,12 @@ fun PlaylistDetailScreen(
     }
 
     songForEdit?.let { song ->
-        LaunchedEffect(song) {
-            editTitle = song.title
-            editArtist = song.artist
-        }
-        AlertDialog(
-            onDismissRequest = { songForEdit = null },
-            title = { Text("Editar información") },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = editTitle,
-                        onValueChange = { editTitle = it },
-                        label = { Text("Título") },
-                        singleLine = true
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = editArtist,
-                        onValueChange = { editArtist = it },
-                        label = { Text("Artista") },
-                        singleLine = true
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (editTitle.isNotBlank()) {
-                        mainViewModel.updateSongInfo(song, editTitle, editArtist)
-                    }
-                    songForEdit = null
-                }) { Text("Guardar") }
-            },
-            dismissButton = {
-                TextButton(onClick = { songForEdit = null }) { Text("Cancelar") }
+        SongInfoEditorDialog(
+            song = song,
+            onDismiss = { songForEdit = null },
+            onSave = { title, artist, tags ->
+                mainViewModel.updateSongInfo(song, title, artist, tags)
+                songForEdit = null
             }
         )
     }
@@ -319,6 +289,7 @@ fun PlaylistDetailScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PlaylistSongRow(
     song: Song,
@@ -390,7 +361,9 @@ private fun PlaylistSongRow(
                 }
             }
         },
-        modifier = Modifier.padding(horizontal = 4.dp)
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .combinedClickable(onClick = onPlay, onLongClick = onEditInfo)
     )
     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 }

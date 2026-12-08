@@ -15,7 +15,8 @@ data class Song(
     val duration: Long = 0,
     val uriString: String,
     val albumArtUriString: String? = null,
-    val dateAdded: Long = System.currentTimeMillis()
+    val dateAdded: Long = System.currentTimeMillis(),
+    val tags: String = ""
 ) {
     val uri: Uri
         get() = uriString.toUri()

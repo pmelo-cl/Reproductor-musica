@@ -24,6 +24,6 @@ interface SongDao {
     @Query("SELECT * FROM songs WHERE uriString = :uriString LIMIT 1")
     suspend fun getSongByUri(uriString: String): Song?
 
-    @Query("UPDATE songs SET title = :title, artist = :artist WHERE id = :id")
-    suspend fun updateInfo(id: Long, title: String, artist: String)
+    @Query("UPDATE songs SET title = :title, artist = :artist, tags = :tags WHERE id = :id")
+    suspend fun updateInfo(id: Long, title: String, artist: String, tags: String)
 }

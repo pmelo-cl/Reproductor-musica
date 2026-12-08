@@ -1,13 +1,20 @@
 package com.example.reproductormusica.ui.screens
 
 import android.annotation.SuppressLint
-import android.content.ContentResolver
-import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,17 +67,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import coil.compose.AsyncImage
 import com.example.reproductormusica.R
 import com.example.reproductormusica.ui.MainViewModel
+import com.example.reproductormusica.ui.components.SongInfoEditorDialog
 import kotlin.math.floor
-import androidx.core.graphics.scale
-import androidx.core.graphics.get
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,20 +84,22 @@ fun PlayerScreen(
     viewModel: MainViewModel,
     onBack: () -> Unit
 ) {
-    val context = LocalContext.current
     val currentSong by viewModel.currentSong.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val position by viewModel.playbackPosition.collectAsState()
     val duration by viewModel.duration.collectAsState()
+    val animatedPosition by animateFloatAsState(
+        targetValue = position.coerceIn(0L, duration.coerceAtLeast(0L)).toFloat(),
+        animationSpec = tween(durationMillis = 250),
+        label = "playerProgress"
+    )
     val themePrimary = MaterialTheme.colorScheme.primary
 
     var showOptionsMenu by remember { mutableStateOf(false) }
     var showEditDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
-    var editTitle by remember { mutableStateOf("") }
-    var editArtist by remember { mutableStateOf("") }
-    var repeatMode by remember { mutableIntStateOf(Player.REPEAT_MODE_OFF) }
-    var shuffleEnabled by remember { mutableStateOf(false) }
+    val repeatMode by viewModel.repeatMode.collectAsState()
+    val shuffleEnabled by viewModel.shuffleEnabled.collectAsState()
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -107,23 +115,6 @@ fun PlayerScreen(
     val song = currentSong ?: run {
         LaunchedEffect(Unit) { onBack() }
         return
-    }
-
-    var coverPrimaryColor by remember(song.albumArtUri) {
-        mutableStateOf(themePrimary)
-    }
-
-    LaunchedEffect(song.albumArtUri) {
-        coverPrimaryColor = extractPrimaryColorFromAlbumArt(
-            albumArtUri = song.albumArtUri,
-            fallback = themePrimary,
-            contextResolver = { context.contentResolver }
-        )
-    }
-
-    LaunchedEffect(song.id) {
-        editTitle = song.title
-        editArtist = song.artist
     }
 
     Scaffold(
@@ -182,7 +173,7 @@ fun PlayerScreen(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            coverPrimaryColor.copy(alpha = 0.5f),
+                            themePrimary.copy(alpha = 0.5f),
                             MaterialTheme.colorScheme.secondary.copy(alpha = 0.32f),
                             MaterialTheme.colorScheme.background
                         )
@@ -196,41 +187,89 @@ fun PlayerScreen(
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (song.albumArtUri != null) {
-                    AsyncImage(
-                        model = song.albumArtUri,
-                        contentDescription = "Portada",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(16.dp)),
-                        contentScale = ContentScale.Crop
-                    )
-                } else {
-                    Image(
-                        painter = painterResource(R.drawable.ic_default_album),
-                        contentDescription = "Portada",
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(16.dp)),
-                        contentScale = ContentScale.Crop
-                    )
+                AnimatedContent(
+                    targetState = song,
+                    modifier = Modifier.fillMaxWidth(),
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 10 }) togetherWith
+                            (fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 10 })
+                    },
+                    label = "playerSong"
+                ) { displayedSong ->
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (displayedSong.albumArtUri != null) {
+                            AsyncImage(
+                                model = displayedSong.albumArtUri,
+                                contentDescription = "Portada",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .pointerInput(displayedSong.id) {
+                                        var distance = 0f
+                                        val threshold = 56.dp.toPx()
+                                        detectHorizontalDragGestures(
+                                            onHorizontalDrag = { change, amount ->
+                                                change.consume()
+                                                distance += amount
+                                            },
+                                            onDragEnd = {
+                                                if (distance < -threshold) viewModel.playNext()
+                                                else if (distance > threshold) viewModel.playPrevious()
+                                                distance = 0f
+                                            },
+                                            onDragCancel = { distance = 0f }
+                                        )
+                                    }
+                                    .clip(RoundedCornerShape(16.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                        } else {
+                            Image(
+                                painter = painterResource(R.drawable.ic_default_album),
+                                contentDescription = "Portada",
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .pointerInput(displayedSong.id) {
+                                        var distance = 0f
+                                        val threshold = 56.dp.toPx()
+                                        detectHorizontalDragGestures(
+                                            onHorizontalDrag = { change, amount ->
+                                                change.consume()
+                                                distance += amount
+                                            },
+                                            onDragEnd = {
+                                                if (distance < -threshold) viewModel.playNext()
+                                                else if (distance > threshold) viewModel.playPrevious()
+                                                distance = 0f
+                                            },
+                                            onDragCancel = { distance = 0f }
+                                        )
+                                    }
+                                    .clip(RoundedCornerShape(16.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(24.dp))
+                        Text(
+                            text = displayedSong.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            maxLines = 2
+                        )
+                        Text(
+                            text = displayedSong.artist,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))
-                Text(text = song.title, style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    text = song.artist,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
                 Slider(
-                    value = position.toFloat(),
+                    value = animatedPosition,
                     onValueChange = { viewModel.seekTo(it.toLong()) },
-                    valueRange = 0f..duration.toFloat(),
+                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
@@ -248,8 +287,7 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = {
-                        shuffleEnabled = !shuffleEnabled
-                        viewModel.setShuffleMode(shuffleEnabled)
+                        viewModel.setShuffleMode(!shuffleEnabled)
                     }) {
                         Icon(
                             Icons.Default.Shuffle,
@@ -264,22 +302,28 @@ fun PlayerScreen(
                         onClick = { viewModel.playPause() },
                         modifier = Modifier.size(64.dp)
                     ) {
-                        Icon(
-                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            if (isPlaying) "Pausar" else "Reproducir",
-                            modifier = Modifier.size(32.dp)
-                        )
+                        AnimatedContent(
+                            targetState = isPlaying,
+                            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(140)) },
+                            label = "playerPlayPause"
+                        ) { playing ->
+                            Icon(
+                                if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                if (playing) "Pausar" else "Reproducir",
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
                     }
                     IconButton(onClick = { viewModel.playNext() }) {
                         Icon(Icons.Default.SkipNext, "Siguiente")
                     }
                     IconButton(onClick = {
-                        repeatMode = when (repeatMode) {
+                        val nextRepeatMode = when (repeatMode) {
                             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
                             Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
                             else -> Player.REPEAT_MODE_OFF
                         }
-                        viewModel.setRepeatMode(repeatMode)
+                        viewModel.setRepeatMode(nextRepeatMode)
                     }) {
                         Icon(
                             Icons.Default.Repeat,
@@ -297,42 +341,19 @@ fun PlayerScreen(
     }
 
     if (showEditDialog) {
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text("Editar informacion") },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = editTitle,
-                        onValueChange = { editTitle = it },
-                        label = { Text("Titulo") },
-                        singleLine = true
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = editArtist,
-                        onValueChange = { editArtist = it },
-                        label = { Text("Artista") },
-                        singleLine = true
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (editTitle.isNotBlank()) {
-                        viewModel.updateSongInfo(song, editTitle, editArtist)
-                    }
-                }) { Text("Guardar") }
-            },
-            dismissButton = {
-                TextButton(onClick = { }) { Text("Cancelar") }
+        SongInfoEditorDialog(
+            song = song,
+            onDismiss = { showEditDialog = false },
+            onSave = { title, artist, tags ->
+                viewModel.updateSongInfo(song, title, artist, tags)
+                showEditDialog = false
             }
         )
     }
 
     if (showDeleteDialog) {
         AlertDialog(
-            onDismissRequest = { },
+            onDismissRequest = { showDeleteDialog = false },
             title = { Text("Eliminar cancion") },
             text = { Text("Seguro que quieres eliminar '${song.title}'?") },
             confirmButton = {
@@ -342,25 +363,10 @@ fun PlayerScreen(
                 }) { Text("Eliminar") }
             },
             dismissButton = {
-                TextButton(onClick = { }) { Text("Cancelar") }
+                TextButton(onClick = { showDeleteDialog = false }) { Text("Cancelar") }
             }
         )
     }
-}
-
-private fun extractPrimaryColorFromAlbumArt(
-    albumArtUri: Uri?,
-    fallback: Color,
-    contextResolver: () -> ContentResolver
-): Color {
-    if (albumArtUri == null) return fallback
-    return runCatching {
-        contextResolver().openInputStream(albumArtUri)?.use { stream ->
-            val bitmap = BitmapFactory.decodeStream(stream) ?: return@runCatching fallback
-            val tiny = bitmap.scale(1, 1)
-            Color(tiny[0, 0])
-        } ?: fallback
-    }.getOrDefault(fallback)
 }
 
 @SuppressLint("DefaultLocale")

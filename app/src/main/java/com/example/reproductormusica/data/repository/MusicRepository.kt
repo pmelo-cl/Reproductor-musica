@@ -7,9 +7,11 @@ import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.example.reproductormusica.data.database.SongDao
 import com.example.reproductormusica.models.Song
 import com.example.reproductormusica.utils.MetadataFetcher
+import com.example.reproductormusica.utils.MetadataCleaner
 import com.example.reproductormusica.utils.sanitizedFileName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -19,12 +21,14 @@ import kotlin.math.abs
 
 class MusicRepository(
     private val songDao: SongDao,
-    private val contentResolver: ContentResolver
+    private val contentResolver: ContentResolver,
+    private val context: Context
 ) {
     fun getAllSongs(): Flow<List<Song>> = songDao.getAllSongs()
 
     suspend fun addSongFromUri(uri: Uri, context: Context): Long {
         return withContext(Dispatchers.IO) {
+            val fallbackTitle = MetadataCleaner.cleanTrackTitle(displayName(uri))
             val existing = songDao.getSongByUri(uri.toString())
             if (existing != null) {
                 return@withContext -1L
@@ -48,8 +52,12 @@ class MusicRepository(
                 val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 val duration = durationStr?.toLongOrNull() ?: 0L
 
-                val title = extractedTitle?.takeIf { it.isNotBlank() } ?: uri.sanitizedFileName()
-                val artist = extractedArtist?.takeIf { it.isNotBlank() } ?: "Artista desconocido"
+                val title = MetadataCleaner.cleanTrackTitle(
+                    extractedTitle?.takeIf { it.isNotBlank() } ?: fallbackTitle
+                ).ifBlank { fallbackTitle }
+                val artist = MetadataCleaner.cleanArtistName(
+                    extractedArtist?.takeIf { it.isNotBlank() } ?: "Artista desconocido"
+                ).ifBlank { "Artista desconocido" }
 
                 val embedded = retriever.embeddedPicture
                 var albumArtUri: String? = null
@@ -58,6 +66,7 @@ class MusicRepository(
                 }
 
                 val album = extractedAlbum?.takeIf { it.isNotBlank() }
+                    ?.let(MetadataCleaner::cleanAlbumName)?.takeIf { it.isNotBlank() }
 
                 val song = Song(
                     title = title,
@@ -71,20 +80,16 @@ class MusicRepository(
                 if (insertId == -1L) return@withContext -1L
 
                 val current = song.copy(id = insertId)
-                val shouldFetchOnline = isNetworkAvailable(context) && (
-                    albumArtUri == null ||
-                    album.isNullOrBlank() ||
-                    artist == "Artista desconocido" ||
-                    artist == "Desconocido"
-                )
+                // Embedded art may be a video thumbnail; check a high-confidence album cover online too.
+                val shouldFetchOnline = isNetworkAvailable(context)
                 if (shouldFetchOnline) {
                     try {
                         val meta = MetadataFetcher.getInstance(context).fetchTrackMetadata(title, artist, album)
                         if (meta != null) {
                             val updated = current.copy(
                                 albumArtUriString = meta.albumArtUriString ?: current.albumArtUriString,
-                                artist = meta.artistDisplayName ?: current.artist,
-                                album = meta.albumTitle ?: current.album
+                                artist = meta.artistDisplayName?.let(MetadataCleaner::cleanArtistName) ?: current.artist,
+                                album = meta.albumTitle?.let(MetadataCleaner::cleanAlbumName) ?: current.album
                             )
                             if (updated != current) {
                                 songDao.update(updated)
@@ -98,7 +103,7 @@ class MusicRepository(
             } catch (e: Exception) {
                 e.printStackTrace()
                 val song = Song(
-                    title = uri.sanitizedFileName(),
+                    title = fallbackTitle,
                     artist = "Desconocido",
                     uriString = uri.toString(),
                     duration = 0L
@@ -110,6 +115,25 @@ class MusicRepository(
         }
     }
 
+    suspend fun refreshSongMetadata(song: Song): Song = withContext(Dispatchers.IO) {
+        val cleanTitle = MetadataCleaner.cleanTrackTitle(song.title)
+        val cleanArtist = MetadataCleaner.cleanArtistName(song.artist)
+        val cleanAlbum = song.album?.let(MetadataCleaner::cleanAlbumName)
+        val meta = if (isNetworkAvailable(context)) {
+            runCatching {
+                MetadataFetcher.getInstance(context).fetchTrackMetadata(cleanTitle, cleanArtist, cleanAlbum)
+            }.getOrNull()
+        } else null
+        val updated = song.copy(
+            title = cleanTitle,
+            artist = meta?.artistDisplayName?.let(MetadataCleaner::cleanArtistName) ?: cleanArtist,
+            album = meta?.albumTitle?.let(MetadataCleaner::cleanAlbumName) ?: cleanAlbum,
+            albumArtUriString = meta?.albumArtUriString ?: song.albumArtUriString
+        )
+        if (updated != song) songDao.update(updated)
+        updated
+    }
+
     suspend fun deleteSong(song: Song) {
         songDao.delete(song)
     }
@@ -119,8 +143,21 @@ class MusicRepository(
         songDao.update(updated)
     }
 
-    suspend fun updateSongInfo(songId: Long, title: String, artist: String) {
-        songDao.updateInfo(songId, title, artist)
+    suspend fun updateSongInfo(songId: Long, title: String, artist: String, tags: String) {
+        songDao.updateInfo(
+            songId,
+            MetadataCleaner.cleanTrackTitle(title),
+            MetadataCleaner.cleanArtistName(artist),
+            tags
+        )
+    }
+
+    private fun displayName(uri: Uri): String {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.sanitizedFileName()
     }
 
     private fun saveEmbeddedArt(context: Context, bytes: ByteArray): String {

@@ -1,7 +1,8 @@
 package com.example.reproductormusica.ui.components
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -9,8 +10,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,6 +25,7 @@ import coil.compose.AsyncImage
 import com.example.reproductormusica.R
 import com.example.reproductormusica.models.Song
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SongListItem(
     song: Song,
@@ -30,15 +34,17 @@ fun SongListItem(
     onChangeAlbumArt: () -> Unit,
     onDelete: () -> Unit,
     onEditInfo: () -> Unit,
+    onRefreshMetadata: () -> Unit,
+    onLongPress: () -> Unit = onEditInfo,
     modifier: Modifier = Modifier
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    var menuExpanded by rememberSaveable { mutableStateOf(false) }
 
     Card(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .clickable { onPlay() },
+            .combinedClickable(onClick = onPlay, onLongClick = onLongPress),
         shape = RoundedCornerShape(16.dp),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
         colors = CardDefaults.cardColors(
@@ -95,6 +101,14 @@ fun SongListItem(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false }
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("Limpiar y buscar metadatos") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onRefreshMetadata()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text("Editar información") },
                         leadingIcon = { Icon(Icons.Default.Edit, null) },
